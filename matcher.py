@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import re
+from typing import Sequence
+
+from rapidfuzz import fuzz
+
+from database import Boss
+
+_APOSTROPHE_RE = re.compile(r"[’`´]")
+_SPACE_RE = re.compile(r"\s+")
+_AWAKENED_MARKERS = ("пробужденн", "awakened")
+
+
+def normalize_text(text: str) -> str:
+    cleaned = text.strip().lower()
+    cleaned = cleaned.replace("ё", "е")
+    cleaned = _APOSTROPHE_RE.sub("'", cleaned)
+    cleaned = _SPACE_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def is_awakened_text(text: str) -> bool:
+    """Возвращает True, если строка содержит маркер пробужденного босса."""
+    norm = normalize_text(text)
+    return any(marker in norm for marker in _AWAKENED_MARKERS)
+
+
+def is_awakened_boss(boss: Boss) -> bool:
+    """Возвращает True, если босс является пробужденным."""
+    return any(is_awakened_text(c) for c in (boss.name_ru, boss.name_en, *boss.aliases))
+
+
+def _boss_candidates(boss: Boss) -> list[str]:
+    candidates = [boss.name_ru, boss.name_en, *boss.aliases]
+    return [normalize_text(c) for c in candidates if c and c.strip()]
+
+
+def _score_candidate(query_norm: str, candidate_norm: str) -> float:
+    if not query_norm or not candidate_norm:
+        return 0.0
+
+    # 1. Точное совпадение
+    if query_norm == candidate_norm:
+        return 100.0
+
+    # 2. Совпадение без апострофов
+    q_no_apos = query_norm.replace("'", "")
+    c_no_apos = candidate_norm.replace("'", "")
+    if q_no_apos == c_no_apos:
+        return 99.0
+
+    # 3. Префиксное совпадение
+    if len(query_norm) >= 2 and candidate_norm.startswith(query_norm):
+        return 90.0 + min(8.0, (len(query_norm) / len(candidate_norm)) * 8.0)
+
+    # 4. Начало любого слова внутри названия
+    if len(query_norm) >= 2:
+        words = candidate_norm.split()
+        if any(w.startswith(query_norm) for w in words):
+            return 84.0 + min(6.0, (len(query_norm) / len(candidate_norm)) * 6.0)
+
+    # 5. Нечеткое сравнение
+    ratio = float(fuzz.ratio(q_no_apos, c_no_apos))
+    token_sort = float(fuzz.token_sort_ratio(q_no_apos, c_no_apos))
+    best = max(ratio, token_sort)
+
+    if len(q_no_apos) >= 4:
+        wratio = float(fuzz.WRatio(q_no_apos, c_no_apos))
+        best = max(best, wratio * 0.95)
+
+    return best
+
+
+def score_boss(query: str, boss: Boss, *, strict_awakened: bool = True) -> float:
+    query_norm = normalize_text(query)
+    if not query_norm:
+        return 0.0
+
+    # Жесткое разделение: «Пробужденный/Awakened» никогда не матчится на обычного и наоборот
+    if strict_awakened and is_awakened_text(query_norm) != is_awakened_boss(boss):
+        return 0.0
+
+    candidates = _boss_candidates(boss)
+    if not candidates:
+        return 0.0
+    return max(_score_candidate(query_norm, c) for c in candidates)
+
+
+def find_best_boss(
+    query: str,
+    bosses: Sequence[Boss],
+    threshold: float = 65.0,
+) -> tuple[Boss | None, float]:
+    """
+    Ищет наиболее подходящего босса по RU/EN названию и алиасам.
+    Гарантирует, что запрос с «пробужденн»/«awakened» никогда не сматчится
+    на обычного босса (и наоборот).
+    """
+    if not query or not query.strip() or not bosses:
+        return None, 0.0
+
+    query_awakened = is_awakened_text(query)
+    best_boss: Boss | None = None
+    best_score = 0.0
+
+    for boss in bosses:
+        if is_awakened_boss(boss) != query_awakened:
+            continue
+        score = score_boss(query, boss, strict_awakened=True)
+        if score > best_score:
+            best_score = score
+            best_boss = boss
+
+    if best_boss is not None and best_score >= threshold:
+        return best_boss, best_score
+    return None, best_score
+
+
+def search_bosses(
+    query: str,
+    bosses: Sequence[Boss],
+    limit: int = 25,
+    min_score: float = 45.0,
+) -> list[Boss]:
+    """
+    Поиск списка боссов для Discord Autocomplete (до 25 вариантов).
+    Если пользователь уже ввел 'пробужденн'/'awakened' — показываем только пробужденных;
+    если ввел короткий префикс вроде 'проб' или 'фелис' — показываем подходящие варианты
+    в выпадающем списке для удобства выбора.
+    """
+    if not query or not query.strip():
+        return list(bosses)[:limit]
+
+    query_norm = normalize_text(query)
+    strict = is_awakened_text(query_norm)
+    scored: list[tuple[float, Boss]] = []
+
+    for boss in bosses:
+        score = score_boss(query_norm, boss, strict_awakened=strict)
+        if score >= min_score:
+            scored.append((score, boss))
+
+    scored.sort(key=lambda item: (-item[0], item[1].name_ru.lower()))
+    return [boss for _, boss in scored[:limit]]

@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import logging
+import re
+from typing import TYPE_CHECKING, Sequence
+
+import discord
+
+from database import Boss, TimerEntry
+from vision import parse_kill_time
+
+if TYPE_CHECKING:
+    from bot import BossTrackerBot
+
+logger = logging.getLogger(__name__)
+
+
+def build_kill_embed(
+    boss: Boss,
+    timer: TimerEntry,
+    *,
+    source_text: str,
+    confidence: float | None = None,
+    notes: str | None = None,
+    skipped_duplicates: int = 0,
+    used_screen_respawn: bool = False,
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"⚔️ {boss.full_name}",
+        color=discord.Color.green(),
+    )
+    embed.add_field(name="📍 Локация", value=boss.location_display, inline=True)
+    embed.add_field(name="⏱️ Респ", value=boss.respawn_display, inline=True)
+    embed.add_field(name="\u200b", value="\u200b", inline=True)
+
+    embed.add_field(
+        name="💀 Время убийства",
+        value=f"<t:{timer.last_kill_ts}:t> (<t:{timer.last_kill_ts}:d>)",
+        inline=True,
+    )
+    respawn_tag = " *(со скрина)*" if used_screen_respawn else ""
+    embed.add_field(
+        name="🔔 Следующий респ",
+        value=f"<t:{timer.next_respawn_ts}:t> (<t:{timer.next_respawn_ts}:R>){respawn_tag}",
+        inline=True,
+    )
+
+    footer_parts = [source_text]
+    if skipped_duplicates > 0:
+        footer_parts.append(f"Пропущено устаревших/дублей: {skipped_duplicates}")
+    if confidence is not None:
+        footer_parts.append(f"Уверенность AI: {int(confidence * 100)}%")
+    if notes:
+        trimmed = notes.strip()
+        if len(trimmed) > 120:
+            trimmed = trimmed[:117] + "..."
+        footer_parts.append(trimmed)
+
+    embed.set_footer(text=" • ".join(footer_parts))
+    return embed
+
+
+def build_multi_kill_embed(
+    updated_entries: Sequence[tuple[Boss, TimerEntry, bool]],
+    *,
+    source_text: str,
+    skipped_duplicates: int = 0,
+    unmatched_names: Sequence[str] = (),
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"⚔️ Обновлено таймеров со скриншота: {len(updated_entries)}",
+        color=discord.Color.green(),
+    )
+
+    lines: list[str] = []
+    for boss, timer, used_screen_respawn in updated_entries:
+        resp_note = " *(со скрина)*" if used_screen_respawn else ""
+        lines.append(
+            f"• **{boss.name_ru}** (`{boss.location_display}`)\n"
+            f"  💀 Убит: <t:{timer.last_kill_ts}:t> (<t:{timer.last_kill_ts}:d>) → "
+            f"🔔 Респ: <t:{timer.next_respawn_ts}:t> (<t:{timer.next_respawn_ts}:R>){resp_note}"
+        )
+
+    embed.description = "\n".join(lines)
+
+    if unmatched_names:
+        embed.add_field(
+            name="⚠️ Не найдены в справочнике",
+            value=", ".join(f"`{name}`" for name in unmatched_names),
+            inline=False,
+        )
+
+    footer_parts = [source_text]
+    if skipped_duplicates > 0:
+        footer_parts.append(f"Пропущено устаревших/дублей: {skipped_duplicates}")
+    embed.set_footer(text=" • ".join(footer_parts))
+    return embed
+
+
+class FixTimeModal(discord.ui.Modal, title="Исправить время убийства"):
+    time_input: discord.ui.TextInput = discord.ui.TextInput(
+        label="Время убийства (HH:MM или DD.MM.YYYY HH:MM)",
+        placeholder="Например: 07:42 или 05.11.2026 07:42",
+        required=True,
+        min_length=4,
+        max_length=20,
+    )
+
+    def __init__(self, bot: "BossTrackerBot", boss_id: int) -> None:
+        super().__init__()
+        self.bot = bot
+        self.boss_id = boss_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw_time = self.time_input.value.strip()
+        try:
+            kill_ts = parse_kill_time(raw_time, tz_name=self.bot.config.game_timezone)
+        except ValueError as exc:
+            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+            return
+
+        boss = await self.bot.db.get_boss_by_id(self.boss_id)
+        if boss is None:
+            await interaction.response.send_message(
+                "❌ Этот босс больше не найден в базе данных.",
+                ephemeral=True,
+            )
+            return
+
+        timer, _ = await self.bot.db.upsert_timer(
+            boss_id=boss.id,
+            last_kill_ts=kill_ts,
+            respawn_minutes=boss.respawn_minutes,
+            force=True,
+        )
+        embed = build_kill_embed(
+            boss,
+            timer,
+            source_text=f"Исправлено вручную: {interaction.user.display_name}",
+        )
+        view = FixTimeView(boss.id)
+
+        logger.info(
+            "Время убийства босса %s исправлено пользователем %s на %s (ts=%d)",
+            boss.name_ru,
+            interaction.user,
+            raw_time,
+            kill_ts,
+        )
+
+        # Если исходное сообщение было сводным (несколько кнопок), не затираем остальные строки
+        is_multi_message = False
+        if interaction.message is not None:
+            button_count = sum(
+                len(row.children)
+                for row in interaction.message.components
+                if isinstance(row, discord.ActionRow)
+            )
+            is_multi_message = button_count > 1
+
+        if interaction.message is not None and not is_multi_message:
+            await interaction.response.edit_message(embed=embed, view=view)
+        else:
+            await interaction.response.send_message(embed=embed, view=view)
+
+
+class FixTimeButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"fix_time:(?P<boss_id>[0-9]+)",
+):
+    """
+    Персистентная кнопка «Исправить время» (работает даже после перезапуска бота).
+    """
+
+    def __init__(self, boss_id: int, label: str = "Исправить время") -> None:
+        self.boss_id = boss_id
+        if len(label) > 80:
+            label = label[:77] + "..."
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                emoji="✏️",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"fix_time:{boss_id}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "FixTimeButton":
+        boss_id = int(match["boss_id"])
+        return cls(boss_id=boss_id, label=item.label or "Исправить время")
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot: BossTrackerBot = interaction.client  # type: ignore[assignment]
+        modal = FixTimeModal(bot=bot, boss_id=self.boss_id)
+        await interaction.response.send_modal(modal)
+
+
+class FixTimeView(discord.ui.View):
+    def __init__(self, boss_or_bosses: int | Sequence[Boss]) -> None:
+        super().__init__(timeout=None)
+        if isinstance(boss_or_bosses, int):
+            self.add_item(FixTimeButton(boss_id=boss_or_bosses))
+        elif len(boss_or_bosses) == 1:
+            self.add_item(FixTimeButton(boss_id=boss_or_bosses[0].id))
+        else:
+            # До 25 кнопок Discord (на скриншоте 1–6 боссов)
+            for boss in boss_or_bosses[:25]:
+                self.add_item(FixTimeButton(boss_id=boss.id, label=boss.name_ru))

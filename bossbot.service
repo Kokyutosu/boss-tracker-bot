@@ -1,0 +1,19 @@
+[Unit]
+Description=Discord Boss Respawn Tracker Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/boss-tracker-bot
+EnvironmentFile=/opt/boss-tracker-bot/.env
+ExecStart=/opt/boss-tracker-bot/.venv/bin/python /opt/boss-tracker-bot/bot.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
