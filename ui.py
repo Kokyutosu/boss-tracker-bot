@@ -26,12 +26,12 @@ def build_kill_embed(
     used_screen_respawn: bool = False,
 ) -> discord.Embed:
     embed = discord.Embed(
-        title=f"⚔️ {boss.full_name}",
-        color=discord.Color.green(),
+        title=f"⚔️ {boss.purple_badge}{boss.full_name}",
+        color=discord.Color.purple() if boss.is_purple else discord.Color.green(),
     )
     embed.add_field(name="📍 Локация", value=boss.location_display, inline=True)
     embed.add_field(name="⏱️ Респ", value=boss.respawn_display, inline=True)
-    embed.add_field(name="\u200b", value="\u200b", inline=True)
+    embed.add_field(name="🎲 Шанс", value=f"{boss.spawn_chance}%", inline=True)
 
     embed.add_field(
         name="💀 Время убийства",
@@ -44,6 +44,14 @@ def build_kill_embed(
         value=f"<t:{timer.next_respawn_ts}:t> (<t:{timer.next_respawn_ts}:R>){respawn_tag}",
         inline=True,
     )
+    if boss.after_restart_display:
+        embed.add_field(
+            name="🔁 После рестарта",
+            value=boss.after_restart_display,
+            inline=True,
+        )
+    else:
+        embed.add_field(name="\u200b", value="\u200b", inline=True)
 
     footer_parts = [source_text]
     if skipped_duplicates > 0:
@@ -67,16 +75,23 @@ def build_multi_kill_embed(
     skipped_duplicates: int = 0,
     unmatched_names: Sequence[str] = (),
 ) -> discord.Embed:
+    has_purple = any(b.is_purple for b, _, _ in updated_entries)
     embed = discord.Embed(
         title=f"⚔️ Обновлено таймеров со скриншота: {len(updated_entries)}",
-        color=discord.Color.green(),
+        color=discord.Color.purple() if has_purple else discord.Color.green(),
     )
 
     lines: list[str] = []
     for boss, timer, used_screen_respawn in updated_entries:
         resp_note = " *(со скрина)*" if used_screen_respawn else ""
+        restart_part = (
+            f" • после рестарта {boss.after_restart_display}"
+            if boss.after_restart_display
+            else ""
+        )
         lines.append(
-            f"• **{boss.name_ru}** (`{boss.location_display}`)\n"
+            f"• {boss.purple_badge}**{boss.name_ru}** "
+            f"(`{boss.location_display}` • 🎲 {boss.spawn_chance}%{restart_part})\n"
             f"  💀 Убит: <t:{timer.last_kill_ts}:t> (<t:{timer.last_kill_ts}:d>) → "
             f"🔔 Респ: <t:{timer.next_respawn_ts}:t> (<t:{timer.next_respawn_ts}:R>){resp_note}"
         )
@@ -148,7 +163,6 @@ class FixTimeModal(discord.ui.Modal, title="Исправить время уби
             kill_ts,
         )
 
-        # Если исходное сообщение было сводным (несколько кнопок), не затираем остальные строки
         is_multi_message = False
         if interaction.message is not None:
             button_count = sum(
@@ -168,9 +182,7 @@ class FixTimeButton(
     discord.ui.DynamicItem[discord.ui.Button],
     template=r"fix_time:(?P<boss_id>[0-9]+)",
 ):
-    """
-    Персистентная кнопка «Исправить время» (работает даже после перезапуска бота).
-    """
+    """Персистентная кнопка «Исправить время» (работает даже после перезапуска бота)."""
 
     def __init__(self, boss_id: int, label: str = "Исправить время") -> None:
         self.boss_id = boss_id
@@ -209,6 +221,5 @@ class FixTimeView(discord.ui.View):
         elif len(boss_or_bosses) == 1:
             self.add_item(FixTimeButton(boss_id=boss_or_bosses[0].id))
         else:
-            # До 25 кнопок Discord (на скриншоте 1–6 боссов)
             for boss in boss_or_bosses[:25]:
                 self.add_item(FixTimeButton(boss_id=boss.id, label=boss.name_ru))

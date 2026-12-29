@@ -65,13 +65,19 @@ def _parse_aliases_csv(raw: str) -> list[str]:
 
 def _format_timer_line(entry: TimerEntry) -> str:
     boss = entry.boss
+    restart_part = (
+        f" • после рестарта {boss.after_restart_display}"
+        if boss.after_restart_display
+        else ""
+    )
     est_suffix = (
         f" 🔄 *(автопродлен ×{entry.missed_cycles})*"
         if entry.is_estimated == 1
         else ""
     )
     return (
-        f"**{boss.name_ru}** (`{boss.location_display}`) — "
+        f"{boss.purple_badge}**{boss.name_ru}** "
+        f"(`{boss.location_display}` • 🎲 {boss.spawn_chance}%{restart_part}) — "
         f"<t:{entry.next_respawn_ts}:t> (<t:{entry.next_respawn_ts}:R>){est_suffix}"
     )
 
@@ -102,6 +108,34 @@ def _add_chunked_fields(
     if chunk:
         field_name = title if part_idx == 1 else f"{title} (продолжение {part_idx})"
         embed.add_field(name=field_name, value="\n".join(chunk), inline=False)
+
+
+def _build_boss_info_embed(boss: Boss, *, title: str, color: discord.Color) -> discord.Embed:
+    embed = discord.Embed(
+        title=title,
+        description=f"{boss.purple_badge}**{boss.full_name}** (ID: `{boss.id}`)",
+        color=color,
+    )
+    embed.add_field(name="📍 Локация", value=boss.location_display, inline=True)
+    embed.add_field(
+        name="⏱️ Респ",
+        value=f"{boss.respawn_minutes} мин ({boss.respawn_display})",
+        inline=True,
+    )
+    embed.add_field(name="🎲 Шанс", value=f"{boss.spawn_chance}%", inline=True)
+    embed.add_field(
+        name="🔁 После рестарта",
+        value=boss.after_restart_display or "—",
+        inline=True,
+    )
+    embed.add_field(name="🟣 Фиол", value="Да" if boss.is_purple else "Нет", inline=True)
+    embed.add_field(name="\u200b", value="\u200b", inline=True)
+    embed.add_field(
+        name="Алиасы",
+        value=", ".join(boss.aliases) if boss.aliases else "—",
+        inline=False,
+    )
+    return embed
 
 
 class BossTrackerBot(commands.Bot):
@@ -234,7 +268,6 @@ class BossTrackerBot(commands.Bot):
 
         bosses = await self.db.get_all_bosses()
 
-        # Предварительно парсим все строки, чтобы обработать их от самых свежих к старым
         parsed_rows: list[tuple[int, int | None, Boss, BossKillItem]] = []
         unmatched_names: list[str] = []
         invalid_time_rows: list[str] = []
@@ -286,13 +319,31 @@ class BossTrackerBot(commands.Bot):
 
             parsed_rows.append((kill_ts, respawn_ts, boss, item))
 
-        # Сортируем по убыванию времени убийства: более свежее всегда применяется первым
-        parsed_rows.sort(key=lambda row: row[0], reverse=True)
+        # Сортируем от свежих к старым (при равном времени приоритет у строки с respawn_time)
+        parsed_rows.sort(key=lambda row: (row[0], row[1] is not None), reverse=True)
 
-        updated_entries: list[tuple[Boss, TimerEntry, bool, BossKillItem]] = []
+        # Дедупликация внутри одного скриншота (например, Пробужденная Фелис + обычная Фелис)
+        deduped_rows: list[tuple[int, int | None, Boss, BossKillItem]] = []
+        seen_boss_ids: set[int] = set()
         skipped_duplicates = 0
 
-        for kill_ts, respawn_ts, boss, item in parsed_rows:
+        for row in parsed_rows:
+            boss_id = row[2].id
+            if boss_id in seen_boss_ids:
+                skipped_duplicates += 1
+                logger.info(
+                    "Свернут дубль босса %s (ID=%d) на одном скриншоте (kill=%s)",
+                    row[2].name_ru,
+                    boss_id,
+                    row[3].kill_time,
+                )
+                continue
+            seen_boss_ids.add(boss_id)
+            deduped_rows.append(row)
+
+        updated_entries: list[tuple[Boss, TimerEntry, bool, BossKillItem]] = []
+
+        for kill_ts, respawn_ts, boss, item in deduped_rows:
             timer, was_updated = await self.db.upsert_timer(
                 boss_id=boss.id,
                 last_kill_ts=kill_ts,
@@ -304,8 +355,9 @@ class BossTrackerBot(commands.Bot):
                 used_screen_respawn = respawn_ts is not None
                 updated_entries.append((boss, timer, used_screen_respawn, item))
                 logger.info(
-                    "Обновлен таймер со скрина: %s | kill=%s | respawn=%d (screen=%s)",
+                    "Обновлен таймер со скрина: %s (распознано как %r) | kill=%s | respawn=%d (screen=%s)",
                     boss.name_ru,
+                    item.boss_name,
                     item.kill_time,
                     timer.next_respawn_ts,
                     used_screen_respawn,
@@ -322,7 +374,7 @@ class BossTrackerBot(commands.Bot):
 
         source_text = f"Скриншот от {message.author.display_name}"
 
-        # 1. Обновлен ровно 1 босс — показываем детальную карточку
+        # 1. Обновлен ровно 1 босс
         if len(updated_entries) == 1:
             boss, timer, used_screen_respawn, item = updated_entries[0]
             await self._mark_message_reaction(message, "✅")
@@ -348,7 +400,7 @@ class BossTrackerBot(commands.Bot):
             )
             return
 
-        # 2. Обновлено несколько боссов — сводная карточка + кнопки правки по каждому
+        # 2. Обновлено несколько боссов
         if len(updated_entries) > 1:
             await self._mark_message_reaction(message, "✅")
             embed = build_multi_kill_embed(
@@ -364,7 +416,7 @@ class BossTrackerBot(commands.Bot):
             )
             return
 
-        # 3. Все распознанные строки оказались дублями/устаревшими — не считаем ошибкой
+        # 3. Все распознанные строки оказались дублями/устаревшими
         if skipped_duplicates > 0:
             await self._mark_message_reaction(message, "✅")
             embed = discord.Embed(
@@ -448,8 +500,8 @@ class BossTrackerBot(commands.Bot):
             for entry in due_timers:
                 boss = entry.boss
                 embed = discord.Embed(
-                    title=f"🔔 Скоро респ: {boss.full_name}",
-                    color=discord.Color.gold(),
+                    title=f"🔔 Скоро респ: {boss.purple_badge}{boss.full_name}",
+                    color=discord.Color.purple() if boss.is_purple else discord.Color.gold(),
                 )
                 embed.add_field(name="📍 Регион", value=boss.region, inline=True)
                 embed.add_field(
@@ -457,11 +509,19 @@ class BossTrackerBot(commands.Bot):
                     value=boss.location or "Не указана",
                     inline=True,
                 )
+                embed.add_field(name="🎲 Шанс", value=f"{boss.spawn_chance}%", inline=True)
                 embed.add_field(
                     name="⏰ Время респа",
                     value=f"<t:{entry.next_respawn_ts}:t> (<t:{entry.next_respawn_ts}:R>)",
-                    inline=False,
+                    inline=True,
                 )
+                if boss.after_restart_display:
+                    embed.add_field(
+                        name="🔁 После рестарта",
+                        value=boss.after_restart_display,
+                        inline=True,
+                    )
+
                 if entry.is_estimated == 1:
                     embed.set_footer(
                         text=f"🔄 Расчетное время (автопродлен ×{entry.missed_cycles})"
@@ -500,7 +560,8 @@ async def boss_autocomplete(
     matches = search_bosses(current, bosses, limit=25)
     choices: list[app_commands.Choice[str]] = []
     for boss in matches:
-        label = f"{boss.name_ru} / {boss.name_en} [{boss.region}]"
+        name_part = f"{boss.name_ru} / {boss.name_en}" if boss.name_en else boss.name_ru
+        label = f"{boss.purple_badge}{name_part} [{boss.region}]"
         if len(label) > 100:
             label = label[:97] + "..."
         choices.append(app_commands.Choice(name=label, value=str(boss.id)))
@@ -628,20 +689,26 @@ def register_commands(bot: BossTrackerBot) -> None:
     @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.describe(
         name_ru="Название на русском",
-        name_en="Название на английском",
         respawn_minutes="Время респа в минутах (например, 240 или 360)",
         region="Регион (например, Дион)",
-        location="Локация (опционально)",
+        name_en="Название на английском (опционально)",
+        location="Подлокация (опционально)",
         aliases="Алиасы через запятую (опционально)",
+        spawn_chance="Шанс появления в % (по умолчанию 100)",
+        after_restart_minutes="Время после рестарта сервера в минутах (опционально, например 360/600/840)",
+        is_purple="Фиол-босс (🟣)",
     )
     async def cmd_boss_add(
         interaction: discord.Interaction,
         name_ru: str,
-        name_en: str,
         respawn_minutes: app_commands.Range[int, 1, 10080],
         region: str,
+        name_en: str = "",
         location: str = "",
         aliases: str = "",
+        spawn_chance: app_commands.Range[int, 1, 100] = 100,
+        after_restart_minutes: app_commands.Range[int, 1, 10080] | None = None,
+        is_purple: bool = False,
     ) -> None:
         alias_list = _parse_aliases_csv(aliases)
         boss = await bot.db.add_boss(
@@ -651,23 +718,11 @@ def register_commands(bot: BossTrackerBot) -> None:
             respawn_minutes=respawn_minutes,
             location=location,
             aliases=alias_list,
+            spawn_chance=spawn_chance,
+            after_restart_minutes=after_restart_minutes,
+            is_purple=is_purple,
         )
-        embed = discord.Embed(
-            title="✅ Босс добавлен",
-            description=f"**{boss.full_name}** (ID: `{boss.id}`)",
-            color=discord.Color.green(),
-        )
-        embed.add_field(name="Локация", value=boss.location_display, inline=True)
-        embed.add_field(
-            name="Респ",
-            value=f"{boss.respawn_minutes} мин ({boss.respawn_display})",
-            inline=True,
-        )
-        embed.add_field(
-            name="Алиасы",
-            value=", ".join(boss.aliases) if boss.aliases else "—",
-            inline=False,
-        )
+        embed = _build_boss_info_embed(boss, title="✅ Босс добавлен", color=discord.Color.green())
         await interaction.response.send_message(embed=embed)
 
     # 4. /boss_edit (только для админов)
@@ -678,8 +733,11 @@ def register_commands(bot: BossTrackerBot) -> None:
         boss="Выберите босса",
         respawn_minutes="Новое время респа в минутах",
         region="Новый регион",
-        location="Новая локация (передайте '-' чтобы очистить)",
+        location="Новая подлокация (передайте '-' чтобы очистить)",
         aliases="Новые алиасы через запятую (передайте '-' чтобы очистить)",
+        spawn_chance="Новый шанс появления в % (1–100)",
+        after_restart_minutes="Время после рестарта в минутах (0 — очистить)",
+        is_purple="Фиол-босс (True / False)",
     )
     @app_commands.autocomplete(boss=boss_autocomplete)
     async def cmd_boss_edit(
@@ -689,13 +747,27 @@ def register_commands(bot: BossTrackerBot) -> None:
         region: str | None = None,
         location: str | None = None,
         aliases: str | None = None,
+        spawn_chance: app_commands.Range[int, 1, 100] | None = None,
+        after_restart_minutes: app_commands.Range[int, 0, 10080] | None = None,
+        is_purple: bool | None = None,
     ) -> None:
         target = await _resolve_boss_arg(bot, boss)
         if target is None:
             await interaction.response.send_message(f"❌ Босс `{boss}` не найден.", ephemeral=True)
             return
 
-        if all(v is None for v in (respawn_minutes, region, location, aliases)):
+        if all(
+            v is None
+            for v in (
+                respawn_minutes,
+                region,
+                location,
+                aliases,
+                spawn_chance,
+                after_restart_minutes,
+                is_purple,
+            )
+        ):
             await interaction.response.send_message(
                 "ℹ️ Укажите хотя бы одно поле для обновления.",
                 ephemeral=True,
@@ -704,6 +776,8 @@ def register_commands(bot: BossTrackerBot) -> None:
 
         clean_location = "" if location == "-" else location
         clean_aliases = _parse_aliases_csv(aliases) if aliases is not None else None
+        clear_restart = after_restart_minutes == 0
+        restart_val = None if clear_restart else after_restart_minutes
 
         updated = await bot.db.update_boss(
             target.id,
@@ -711,25 +785,14 @@ def register_commands(bot: BossTrackerBot) -> None:
             location=clean_location,
             aliases=clean_aliases,
             respawn_minutes=respawn_minutes,
+            spawn_chance=spawn_chance,
+            after_restart_minutes=restart_val,
+            clear_after_restart=clear_restart,
+            is_purple=is_purple,
         )
         assert updated is not None
 
-        embed = discord.Embed(
-            title="✏️ Босс обновлен",
-            description=f"**{updated.full_name}** (ID: `{updated.id}`)",
-            color=discord.Color.blue(),
-        )
-        embed.add_field(name="Локация", value=updated.location_display, inline=True)
-        embed.add_field(
-            name="Респ",
-            value=f"{updated.respawn_minutes} мин ({updated.respawn_display})",
-            inline=True,
-        )
-        embed.add_field(
-            name="Алиасы",
-            value=", ".join(updated.aliases) if updated.aliases else "—",
-            inline=False,
-        )
+        embed = _build_boss_info_embed(updated, title="✏️ Босс обновлен", color=discord.Color.blue())
         await interaction.response.send_message(embed=embed)
 
     # 5. /boss_remove (только для админов)
@@ -750,7 +813,8 @@ def register_commands(bot: BossTrackerBot) -> None:
             return
 
         await interaction.response.send_message(
-            f"🗑️ Босс **{removed.full_name}** (`{removed.location_display}`) и его таймер удалены из базы."
+            f"🗑️ Босс {removed.purple_badge}**{removed.full_name}** "
+            f"(`{removed.location_display}`) и его таймер удалены из базы."
         )
 
     # 6. /boss_list [region] (только для админов)
@@ -775,16 +839,44 @@ def register_commands(bot: BossTrackerBot) -> None:
 
         grouped: dict[str, list[str]] = {}
         for b in bosses:
-            loc = f" — {b.location}" if b.location else ""
-            line = f"• **{b.name_ru}** ({b.name_en}){loc} | `{b.respawn_minutes} мин`"
+            en_part = f" ({b.name_en})" if b.name_en else ""
+            loc_part = f" — {b.location}" if b.location else ""
+            restart_part = (
+                f" • рест. {b.after_restart_display}"
+                if b.after_restart_display
+                else ""
+            )
+            line = (
+                f"• {b.purple_badge}**{b.name_ru}**{en_part}{loc_part} | "
+                f"`{b.respawn_display}` • 🎲 {b.spawn_chance}%{restart_part}"
+            )
             grouped.setdefault(b.region, []).append(line)
 
-        title = f"📚 Справочник боссов — {region}" if region else f"📚 Справочник боссов ({len(bosses)})"
-        embed = discord.Embed(title=title, color=discord.Color.teal())
-        for reg_name, lines in grouped.items():
-            _add_chunked_fields(embed, f"🗺️ {reg_name}", lines)
+        base_title = (
+            f"📚 Справочник боссов — {region}"
+            if region
+            else f"📚 Справочник боссов ({len(bosses)})"
+        )
 
-        await interaction.response.send_message(embed=embed)
+        # Разбиваем на несколько Embed, если суммарный текст близок к лимиту Discord (6000 символов)
+        embeds: list[discord.Embed] = []
+        current_embed = discord.Embed(title=base_title, color=discord.Color.teal())
+
+        for reg_name, lines in grouped.items():
+            # Оцениваем длину блока региона
+            block_len = sum(len(l) + 1 for l in lines) + len(reg_name) + 32
+            if current_embed.fields and (len(current_embed) + block_len > 5400 or len(current_embed.fields) >= 20):
+                embeds.append(current_embed)
+                current_embed = discord.Embed(
+                    title=f"{base_title} (продолжение)",
+                    color=discord.Color.teal(),
+                )
+            _add_chunked_fields(current_embed, f"🗺️ {reg_name}", lines)
+
+        if current_embed.fields:
+            embeds.append(current_embed)
+
+        await interaction.response.send_message(embeds=embeds[:10])
 
 
 def main() -> None:

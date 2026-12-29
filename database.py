@@ -12,6 +12,15 @@ import aiosqlite
 logger = logging.getLogger(__name__)
 
 
+def format_duration_minutes(total_minutes: int) -> str:
+    hours, minutes = divmod(total_minutes, 60)
+    if hours and minutes:
+        return f"{hours}ч {minutes}м"
+    if hours:
+        return f"{hours}ч"
+    return f"{minutes}м"
+
+
 @dataclass(slots=True)
 class Boss:
     id: int
@@ -21,6 +30,13 @@ class Boss:
     name_en: str
     aliases: list[str]
     respawn_minutes: int
+    spawn_chance: int = 100
+    after_restart_minutes: int | None = None
+    is_purple: bool = False
+
+    @property
+    def purple_badge(self) -> str:
+        return "🟣 " if self.is_purple else ""
 
     @property
     def location_display(self) -> str:
@@ -36,12 +52,13 @@ class Boss:
 
     @property
     def respawn_display(self) -> str:
-        hours, minutes = divmod(self.respawn_minutes, 60)
-        if hours and minutes:
-            return f"{hours}ч {minutes}м"
-        if hours:
-            return f"{hours}ч"
-        return f"{minutes}м"
+        return format_duration_minutes(self.respawn_minutes)
+
+    @property
+    def after_restart_display(self) -> str | None:
+        if self.after_restart_minutes is None:
+            return None
+        return format_duration_minutes(self.after_restart_minutes)
 
 
 @dataclass(slots=True)
@@ -78,23 +95,28 @@ def compute_auto_extend(
     return next_respawn_ts, missed_cycles, extended
 
 
-def _row_to_boss(row: aiosqlite.Row) -> Boss:
-    raw_aliases = row["aliases"] or "[]"
+def _parse_aliases_json(raw: str | None) -> list[str]:
     try:
-        aliases = json.loads(raw_aliases)
-        if not isinstance(aliases, list):
-            aliases = []
+        data = json.loads(raw or "[]")
+        if not isinstance(data, list):
+            return []
+        return [str(a).strip() for a in data if str(a).strip()]
     except json.JSONDecodeError:
-        aliases = []
+        return []
 
+
+def _row_to_boss(row: aiosqlite.Row) -> Boss:
     return Boss(
         id=row["id"],
         region=row["region"],
         location=row["location"] or "",
         name_ru=row["name_ru"],
-        name_en=row["name_en"],
-        aliases=[str(a).strip() for a in aliases if str(a).strip()],
+        name_en=row["name_en"] or "",
+        aliases=_parse_aliases_json(row["aliases"]),
         respawn_minutes=row["respawn_minutes"],
+        spawn_chance=row["spawn_chance"],
+        after_restart_minutes=row["after_restart_minutes"],
+        is_purple=bool(row["is_purple"]),
     )
 
 
@@ -104,9 +126,12 @@ def _row_to_timer(row: aiosqlite.Row) -> TimerEntry:
         region=row["region"],
         location=row["location"] or "",
         name_ru=row["name_ru"],
-        name_en=row["name_en"],
-        aliases=[str(a).strip() for a in json.loads(row["aliases"] or "[]") if str(a).strip()],
+        name_en=row["name_en"] or "",
+        aliases=_parse_aliases_json(row["aliases"]),
         respawn_minutes=row["respawn_minutes"],
+        spawn_chance=row["spawn_chance"],
+        after_restart_minutes=row["after_restart_minutes"],
+        is_purple=bool(row["is_purple"]),
     )
     return TimerEntry(
         boss=boss,
@@ -116,6 +141,22 @@ def _row_to_timer(row: aiosqlite.Row) -> TimerEntry:
         is_estimated=row["is_estimated"],
         missed_cycles=row["missed_cycles"],
     )
+
+
+_BOSS_COLUMNS = (
+    "id, region, location, name_ru, name_en, aliases, respawn_minutes, "
+    "spawn_chance, after_restart_minutes, is_purple"
+)
+
+_TIMER_JOIN_SELECT = """
+    SELECT
+        t.boss_id, t.last_kill_ts, t.next_respawn_ts,
+        t.reminded, t.is_estimated, t.missed_cycles,
+        b.region, b.location, b.name_ru, b.name_en, b.aliases, b.respawn_minutes,
+        b.spawn_chance, b.after_restart_minutes, b.is_purple
+    FROM timers t
+    JOIN bosses b ON b.id = t.boss_id
+"""
 
 
 class Database:
@@ -155,9 +196,12 @@ class Database:
                     region TEXT NOT NULL,
                     location TEXT NOT NULL DEFAULT '',
                     name_ru TEXT NOT NULL,
-                    name_en TEXT NOT NULL,
+                    name_en TEXT NOT NULL DEFAULT '',
                     aliases TEXT NOT NULL DEFAULT '[]',
-                    respawn_minutes INTEGER NOT NULL
+                    respawn_minutes INTEGER NOT NULL,
+                    spawn_chance INTEGER NOT NULL DEFAULT 100,
+                    after_restart_minutes INTEGER,
+                    is_purple INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS timers (
@@ -193,16 +237,26 @@ class Database:
                     item["region"].strip(),
                     item.get("location", "").strip(),
                     item["name_ru"].strip(),
-                    item["name_en"].strip(),
+                    (item.get("name_en") or "").strip(),
                     json.dumps(item.get("aliases", []), ensure_ascii=False),
                     int(item["respawn_minutes"]),
+                    int(item.get("spawn_chance", 100)),
+                    (
+                        int(item["after_restart_minutes"])
+                        if item.get("after_restart_minutes") is not None
+                        else None
+                    ),
+                    1 if item.get("is_purple", False) else 0,
                 )
                 for item in items
             ]
             await self.conn.executemany(
                 """
-                INSERT INTO bosses (region, location, name_ru, name_en, aliases, respawn_minutes)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO bosses (
+                    region, location, name_ru, name_en, aliases, respawn_minutes,
+                    spawn_chance, after_restart_minutes, is_purple
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows_to_insert,
             )
@@ -213,16 +267,16 @@ class Database:
 
     async def get_all_bosses(self, region: str | None = None) -> list[Boss]:
         if region:
-            query = """
-                SELECT id, region, location, name_ru, name_en, aliases, respawn_minutes
+            query = f"""
+                SELECT {_BOSS_COLUMNS}
                 FROM bosses
                 WHERE LOWER(region) = LOWER(?)
                 ORDER BY name_ru COLLATE NOCASE ASC
             """
             params: tuple = (region.strip(),)
         else:
-            query = """
-                SELECT id, region, location, name_ru, name_en, aliases, respawn_minutes
+            query = f"""
+                SELECT {_BOSS_COLUMNS}
                 FROM bosses
                 ORDER BY region COLLATE NOCASE ASC, name_ru COLLATE NOCASE ASC
             """
@@ -241,11 +295,7 @@ class Database:
 
     async def get_boss_by_id(self, boss_id: int) -> Boss | None:
         async with self.conn.execute(
-            """
-            SELECT id, region, location, name_ru, name_en, aliases, respawn_minutes
-            FROM bosses
-            WHERE id = ?
-            """,
+            f"SELECT {_BOSS_COLUMNS} FROM bosses WHERE id = ?",
             (boss_id,),
         ) as cursor:
             row = await cursor.fetchone()
@@ -256,17 +306,23 @@ class Database:
         *,
         region: str,
         name_ru: str,
-        name_en: str,
         respawn_minutes: int,
+        name_en: str = "",
         location: str = "",
         aliases: Iterable[str] | None = None,
+        spawn_chance: int = 100,
+        after_restart_minutes: int | None = None,
+        is_purple: bool = False,
     ) -> Boss:
         clean_aliases = [a.strip() for a in (aliases or []) if a.strip()]
         async with self._lock:
             cursor = await self.conn.execute(
                 """
-                INSERT INTO bosses (region, location, name_ru, name_en, aliases, respawn_minutes)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO bosses (
+                    region, location, name_ru, name_en, aliases, respawn_minutes,
+                    spawn_chance, after_restart_minutes, is_purple
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     region.strip(),
@@ -275,6 +331,9 @@ class Database:
                     name_en.strip(),
                     json.dumps(clean_aliases, ensure_ascii=False),
                     int(respawn_minutes),
+                    int(spawn_chance),
+                    int(after_restart_minutes) if after_restart_minutes is not None else None,
+                    1 if is_purple else 0,
                 ),
             )
             boss_id = cursor.lastrowid
@@ -296,6 +355,10 @@ class Database:
         name_en: str | None = None,
         aliases: Iterable[str] | None = None,
         respawn_minutes: int | None = None,
+        spawn_chance: int | None = None,
+        after_restart_minutes: int | None = None,
+        clear_after_restart: bool = False,
+        is_purple: bool | None = None,
     ) -> Boss | None:
         updates: list[str] = []
         values: list[object] = []
@@ -319,6 +382,17 @@ class Database:
         if respawn_minutes is not None:
             updates.append("respawn_minutes = ?")
             values.append(int(respawn_minutes))
+        if spawn_chance is not None:
+            updates.append("spawn_chance = ?")
+            values.append(int(spawn_chance))
+        if clear_after_restart:
+            updates.append("after_restart_minutes = NULL")
+        elif after_restart_minutes is not None:
+            updates.append("after_restart_minutes = ?")
+            values.append(int(after_restart_minutes))
+        if is_purple is not None:
+            updates.append("is_purple = ?")
+            values.append(1 if is_purple else 0)
 
         if not updates:
             return await self.get_boss_by_id(boss_id)
@@ -357,15 +431,6 @@ class Database:
         next_respawn_ts: int | None = None,
         force: bool = False,
     ) -> tuple[TimerEntry, bool]:
-        """
-        Создает или обновляет таймер босса.
-        Возвращает (TimerEntry, was_updated).
-
-        Если force=False и в БД уже есть запись с last_kill_ts >= нового last_kill_ts,
-        таймер НЕ перезаписывается и возвращается (существующий TimerEntry, False).
-        Если передан next_respawn_ts (со скриншота) и он > last_kill_ts — используется он,
-        иначе рассчитывается как last_kill_ts + respawn_minutes * 60.
-        """
         computed_next_ts = (
             next_respawn_ts
             if (next_respawn_ts is not None and next_respawn_ts > last_kill_ts)
@@ -407,15 +472,7 @@ class Database:
 
     async def _get_timer_unlocked(self, boss_id: int) -> TimerEntry | None:
         async with self.conn.execute(
-            """
-            SELECT
-                t.boss_id, t.last_kill_ts, t.next_respawn_ts,
-                t.reminded, t.is_estimated, t.missed_cycles,
-                b.region, b.location, b.name_ru, b.name_en, b.aliases, b.respawn_minutes
-            FROM timers t
-            JOIN bosses b ON b.id = t.boss_id
-            WHERE t.boss_id = ?
-            """,
+            f"{_TIMER_JOIN_SELECT} WHERE t.boss_id = ?",
             (boss_id,),
         ) as cursor:
             row = await cursor.fetchone()
@@ -426,16 +483,7 @@ class Database:
 
     async def get_upcoming_timers(self, limit: int = 15) -> list[TimerEntry]:
         async with self.conn.execute(
-            """
-            SELECT
-                t.boss_id, t.last_kill_ts, t.next_respawn_ts,
-                t.reminded, t.is_estimated, t.missed_cycles,
-                b.region, b.location, b.name_ru, b.name_en, b.aliases, b.respawn_minutes
-            FROM timers t
-            JOIN bosses b ON b.id = t.boss_id
-            ORDER BY t.next_respawn_ts ASC
-            LIMIT ?
-            """,
+            f"{_TIMER_JOIN_SELECT} ORDER BY t.next_respawn_ts ASC LIMIT ?",
             (limit,),
         ) as cursor:
             rows = await cursor.fetchall()
@@ -447,13 +495,8 @@ class Database:
         remind_before_seconds: int,
     ) -> list[TimerEntry]:
         async with self.conn.execute(
-            """
-            SELECT
-                t.boss_id, t.last_kill_ts, t.next_respawn_ts,
-                t.reminded, t.is_estimated, t.missed_cycles,
-                b.region, b.location, b.name_ru, b.name_en, b.aliases, b.respawn_minutes
-            FROM timers t
-            JOIN bosses b ON b.id = t.boss_id
+            f"""
+            {_TIMER_JOIN_SELECT}
             WHERE t.reminded = 0
               AND (t.next_respawn_ts - ?) > 0
               AND (t.next_respawn_ts - ?) <= ?
@@ -481,15 +524,7 @@ class Database:
 
         async with self._lock:
             async with self.conn.execute(
-                """
-                SELECT
-                    t.boss_id, t.last_kill_ts, t.next_respawn_ts,
-                    t.reminded, t.is_estimated, t.missed_cycles,
-                    b.region, b.location, b.name_ru, b.name_en, b.aliases, b.respawn_minutes
-                FROM timers t
-                JOIN bosses b ON b.id = t.boss_id
-                WHERE ? >= t.next_respawn_ts + ?
-                """,
+                f"{_TIMER_JOIN_SELECT} WHERE ? >= t.next_respawn_ts + ?",
                 (now_ts, grace_period_seconds),
             ) as cursor:
                 rows = await cursor.fetchall()

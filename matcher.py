@@ -9,7 +9,7 @@ from database import Boss
 
 _APOSTROPHE_RE = re.compile(r"[’`´]")
 _SPACE_RE = re.compile(r"\s+")
-_AWAKENED_MARKERS = ("пробужденн", "awakened")
+_AWAKENED_PREFIX_RE = re.compile(r"^(?:пробужденн(?:ый|ая|ое|ые)|awakened)\s+", re.IGNORECASE)
 
 
 def normalize_text(text: str) -> str:
@@ -20,23 +20,27 @@ def normalize_text(text: str) -> str:
     return cleaned
 
 
-def is_awakened_text(text: str) -> bool:
-    """Возвращает True, если строка содержит маркер пробужденного босса."""
-    norm = normalize_text(text)
-    return any(marker in norm for marker in _AWAKENED_MARKERS)
-
-
-def is_awakened_boss(boss: Boss) -> bool:
-    """Возвращает True, если босс является пробужденным."""
-    return any(is_awakened_text(c) for c in (boss.name_ru, boss.name_en, *boss.aliases))
+def strip_awakened_prefix(text_norm: str) -> str:
+    """Срезает ведущий префикс 'пробужденный/пробужденная/awakened ' для чистого матчинга."""
+    stripped = _AWAKENED_PREFIX_RE.sub("", text_norm).strip()
+    return stripped or text_norm
 
 
 def _boss_candidates(boss: Boss) -> list[str]:
-    candidates = [boss.name_ru, boss.name_en, *boss.aliases]
-    return [normalize_text(c) for c in candidates if c and c.strip()]
+    raw_items = [boss.name_ru, boss.name_en, *boss.aliases]
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in raw_items:
+        if not item or not item.strip():
+            continue
+        norm = normalize_text(item)
+        if norm and norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
 
 
-def _score_candidate(query_norm: str, candidate_norm: str) -> float:
+def _score_pair(query_norm: str, candidate_norm: str) -> float:
     if not query_norm or not candidate_norm:
         return 0.0
 
@@ -72,19 +76,39 @@ def _score_candidate(query_norm: str, candidate_norm: str) -> float:
     return best
 
 
-def score_boss(query: str, boss: Boss, *, strict_awakened: bool = True) -> float:
+def score_boss(query: str, boss: Boss, *, for_autocomplete: bool = False) -> float:
     query_norm = normalize_text(query)
     if not query_norm:
-        return 0.0
-
-    # Жесткое разделение: «Пробужденный/Awakened» никогда не матчится на обычного и наоборот
-    if strict_awakened and is_awakened_text(query_norm) != is_awakened_boss(boss):
         return 0.0
 
     candidates = _boss_candidates(boss)
     if not candidates:
         return 0.0
-    return max(_score_candidate(query_norm, c) for c in candidates)
+
+    query_base = strip_awakened_prefix(query_norm)
+    has_awakened_prefix = query_base != query_norm
+
+    best = 0.0
+    for cand in candidates:
+        # 1. Точное совпадение исходных строк (например, "пробужденный гарет" == алиас)
+        if query_norm == cand:
+            return 100.0
+
+        cand_base = strip_awakened_prefix(cand)
+        if has_awakened_prefix:
+            # Если в запросе есть слово "пробужденный/awakened", сравниваем базовые имена,
+            # чтобы общее слово "пробужденный" не давало ложного fuzzy-совпадения с другим боссом.
+            score = _score_pair(query_base, cand_base)
+        elif for_autocomplete:
+            # В автокомплите разрешаем искать и по префиксу "проб..."
+            score = max(_score_pair(query_norm, cand), _score_pair(query_norm, cand_base))
+        else:
+            score = _score_pair(query_norm, cand_base)
+
+        if score > best:
+            best = score
+
+    return best
 
 
 def find_best_boss(
@@ -94,20 +118,17 @@ def find_best_boss(
 ) -> tuple[Boss | None, float]:
     """
     Ищет наиболее подходящего босса по RU/EN названию и алиасам.
-    Гарантирует, что запрос с «пробужденн»/«awakened» никогда не сматчится
-    на обычного босса (и наоборот).
+    Пробужденные боссы («Пробужденная Фелис», «Пробужденный Гарет», «Пробужденный Брека»
+    и любые другие) сводятся к соответствующему базовому боссу.
     """
     if not query or not query.strip() or not bosses:
         return None, 0.0
 
-    query_awakened = is_awakened_text(query)
     best_boss: Boss | None = None
     best_score = 0.0
 
     for boss in bosses:
-        if is_awakened_boss(boss) != query_awakened:
-            continue
-        score = score_boss(query, boss, strict_awakened=True)
+        score = score_boss(query, boss, for_autocomplete=False)
         if score > best_score:
             best_score = score
             best_boss = boss
@@ -125,19 +146,15 @@ def search_bosses(
 ) -> list[Boss]:
     """
     Поиск списка боссов для Discord Autocomplete (до 25 вариантов).
-    Если пользователь уже ввел 'пробужденн'/'awakened' — показываем только пробужденных;
-    если ввел короткий префикс вроде 'проб' или 'фелис' — показываем подходящие варианты
-    в выпадающем списке для удобства выбора.
     """
     if not query or not query.strip():
         return list(bosses)[:limit]
 
     query_norm = normalize_text(query)
-    strict = is_awakened_text(query_norm)
     scored: list[tuple[float, Boss]] = []
 
     for boss in bosses:
-        score = score_boss(query_norm, boss, strict_awakened=strict)
+        score = score_boss(query_norm, boss, for_autocomplete=True)
         if score >= min_score:
             scored.append((score, boss))
 
