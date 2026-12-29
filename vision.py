@@ -71,11 +71,11 @@ def parse_kill_time(
     allow_future: bool = False,
 ) -> int:
     """
-    Парсит время в Unix timestamp (UTC) с учетом GAME_TIMEZONE.
-    Поддерживаемые форматы (в порядке приоритета):
-      1. DD.MM.YYYY HH:MM (например, '05.11.2026 07:42')
-      2. DD.MM HH:MM      (например, '05.11 07:42')
-      3. HH:MM            (например, '23:55')
+    Парсить час у Unix timestamp (UTC) з урахуванням GAME_TIMEZONE.
+    Підтримувані формати (у порядку пріоритету):
+      1. DD.MM.YYYY HH:MM (наприклад, '05.11.2026 07:42')
+      2. DD.MM HH:MM      (наприклад, '05.11 07:42')
+      3. HH:MM            (наприклад, '23:55')
     """
     tz = ZoneInfo(tz_name)
     now_utc = now_utc or datetime.now(timezone.utc)
@@ -83,7 +83,7 @@ def parse_kill_time(
         now_utc = now_utc.replace(tzinfo=timezone.utc)
     now_local = now_utc.astimezone(tz)
 
-    # 1. Полная дата: DD.MM.YYYY HH:MM (приоритетно)
+    # 1. Повна дата: DD.MM.YYYY HH:MM (пріоритетно)
     match_full = _TIME_FULL_RE.match(time_str)
     if match_full:
         day = int(match_full.group(1))
@@ -94,10 +94,10 @@ def parse_kill_time(
         try:
             dt_local = datetime(year, month, day, hour, minute, 0, tzinfo=tz)
         except ValueError as exc:
-            raise ValueError(f"Некорректная дата или время: {time_str!r}") from exc
+            raise ValueError(f"Некоректна дата або час: {time_str!r}") from exc
         return int(dt_local.astimezone(timezone.utc).timestamp())
 
-    # 2. Дата без года: DD.MM HH:MM
+    # 2. Дата без року: DD.MM HH:MM
     match_ddmm = _TIME_DDMM_RE.match(time_str)
     if match_ddmm:
         day = int(match_ddmm.group(1))
@@ -107,19 +107,19 @@ def parse_kill_time(
         try:
             dt_local = datetime(now_local.year, month, day, hour, minute, 0, tzinfo=tz)
         except ValueError as exc:
-            raise ValueError(f"Некорректная дата или время: {time_str!r}") from exc
+            raise ValueError(f"Некоректна дата або час: {time_str!r}") from exc
 
         if not allow_future and (dt_local - now_local) > timedelta(days=180):
             dt_local = dt_local.replace(year=now_local.year - 1)
         return int(dt_local.astimezone(timezone.utc).timestamp())
 
-    # 3. Только время: HH:MM
+    # 3. Лише час: HH:MM
     match_hm = _TIME_HHMM_RE.match(time_str)
     if match_hm:
         hour = int(match_hm.group(1))
         minute = int(match_hm.group(2))
         if not (0 <= hour <= 23 and 0 <= minute <= 59):
-            raise ValueError("Часы должны быть от 00 до 23, минуты — от 00 до 59.")
+            raise ValueError("Години мають бути від 00 до 23, хвилини — від 00 до 59.")
 
         dt_local = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if not allow_future and (dt_local - now_local) > timedelta(minutes=5):
@@ -127,7 +127,7 @@ def parse_kill_time(
         return int(dt_local.astimezone(timezone.utc).timestamp())
 
     raise ValueError(
-        "Неверный формат времени. Используйте `DD.MM.YYYY HH:MM`, `DD.MM HH:MM` или `HH:MM`."
+        "Неправильний формат часу. Використовуйте `DD.MM.YYYY HH:MM`, `DD.MM HH:MM` або `HH:MM`."
     )
 
 

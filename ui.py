@@ -29,24 +29,24 @@ def build_kill_embed(
         title=f"⚔️ {boss.purple_badge}{boss.full_name}",
         color=discord.Color.purple() if boss.is_purple else discord.Color.green(),
     )
-    embed.add_field(name="📍 Локация", value=boss.location_display, inline=True)
+    embed.add_field(name="📍 Локація", value=boss.location_display, inline=True)
     embed.add_field(name="⏱️ Респ", value=boss.respawn_display, inline=True)
     embed.add_field(name="🎲 Шанс", value=f"{boss.spawn_chance}%", inline=True)
 
     embed.add_field(
-        name="💀 Время убийства",
+        name="💀 Час вбивства",
         value=f"<t:{timer.last_kill_ts}:t> (<t:{timer.last_kill_ts}:d>)",
         inline=True,
     )
-    respawn_tag = " *(со скрина)*" if used_screen_respawn else ""
+    respawn_tag = " *(зі скриншота)*" if used_screen_respawn else ""
     embed.add_field(
-        name="🔔 Следующий респ",
+        name="🔔 Наступний респ",
         value=f"<t:{timer.next_respawn_ts}:t> (<t:{timer.next_respawn_ts}:R>){respawn_tag}",
         inline=True,
     )
     if boss.after_restart_display:
         embed.add_field(
-            name="🔁 После рестарта",
+            name="🔁 Після рестарту",
             value=boss.after_restart_display,
             inline=True,
         )
@@ -55,9 +55,9 @@ def build_kill_embed(
 
     footer_parts = [source_text]
     if skipped_duplicates > 0:
-        footer_parts.append(f"Пропущено устаревших/дублей: {skipped_duplicates}")
+        footer_parts.append(f"Пропущено застарілих/дублів: {skipped_duplicates}")
     if confidence is not None:
-        footer_parts.append(f"Уверенность AI: {int(confidence * 100)}%")
+        footer_parts.append(f"Впевненість ШІ: {int(confidence * 100)}%")
     if notes:
         trimmed = notes.strip()
         if len(trimmed) > 120:
@@ -77,22 +77,22 @@ def build_multi_kill_embed(
 ) -> discord.Embed:
     has_purple = any(b.is_purple for b, _, _ in updated_entries)
     embed = discord.Embed(
-        title=f"⚔️ Обновлено таймеров со скриншота: {len(updated_entries)}",
+        title=f"⚔️ Оновлено таймерів зі скриншота: {len(updated_entries)}",
         color=discord.Color.purple() if has_purple else discord.Color.green(),
     )
 
     lines: list[str] = []
     for boss, timer, used_screen_respawn in updated_entries:
-        resp_note = " *(со скрина)*" if used_screen_respawn else ""
+        resp_note = " *(зі скриншота)*" if used_screen_respawn else ""
         restart_part = (
-            f" • после рестарта {boss.after_restart_display}"
+            f" • після рестарту {boss.after_restart_display}"
             if boss.after_restart_display
             else ""
         )
         lines.append(
             f"• {boss.purple_badge}**{boss.name_ru}** "
             f"(`{boss.location_display}` • 🎲 {boss.spawn_chance}%{restart_part})\n"
-            f"  💀 Убит: <t:{timer.last_kill_ts}:t> (<t:{timer.last_kill_ts}:d>) → "
+            f"  💀 Вбито: <t:{timer.last_kill_ts}:t> (<t:{timer.last_kill_ts}:d>) → "
             f"🔔 Респ: <t:{timer.next_respawn_ts}:t> (<t:{timer.next_respawn_ts}:R>){resp_note}"
         )
 
@@ -100,22 +100,22 @@ def build_multi_kill_embed(
 
     if unmatched_names:
         embed.add_field(
-            name="⚠️ Не найдены в справочнике",
+            name="⚠️ Не знайдені в довіднику",
             value=", ".join(f"`{name}`" for name in unmatched_names),
             inline=False,
         )
 
     footer_parts = [source_text]
     if skipped_duplicates > 0:
-        footer_parts.append(f"Пропущено устаревших/дублей: {skipped_duplicates}")
+        footer_parts.append(f"Пропущено застарілих/дублів: {skipped_duplicates}")
     embed.set_footer(text=" • ".join(footer_parts))
     return embed
 
 
-class FixTimeModal(discord.ui.Modal, title="Исправить время убийства"):
+class FixTimeModal(discord.ui.Modal, title="Виправити час вбивства"):
     time_input: discord.ui.TextInput = discord.ui.TextInput(
-        label="Время убийства (HH:MM или DD.MM.YYYY HH:MM)",
-        placeholder="Например: 07:42 или 05.11.2026 07:42",
+        label="Час вбивства (HH:MM або DD.MM.YYYY HH:MM)",
+        placeholder="Наприклад: 07:42 або 05.11.2026 07:42",
         required=True,
         min_length=4,
         max_length=20,
@@ -137,7 +137,7 @@ class FixTimeModal(discord.ui.Modal, title="Исправить время уби
         boss = await self.bot.db.get_boss_by_id(self.boss_id)
         if boss is None:
             await interaction.response.send_message(
-                "❌ Этот босс больше не найден в базе данных.",
+                "❌ Цього боса більше не знайдено в базі даних.",
                 ephemeral=True,
             )
             return
@@ -151,7 +151,7 @@ class FixTimeModal(discord.ui.Modal, title="Исправить время уби
         embed = build_kill_embed(
             boss,
             timer,
-            source_text=f"Исправлено вручную: {interaction.user.display_name}",
+            source_text=f"Виправлено вручну: {interaction.user.display_name}",
         )
         view = FixTimeView(boss.id)
 
@@ -182,9 +182,9 @@ class FixTimeButton(
     discord.ui.DynamicItem[discord.ui.Button],
     template=r"fix_time:(?P<boss_id>[0-9]+)",
 ):
-    """Персистентная кнопка «Исправить время» (работает даже после перезапуска бота)."""
+    """Персистентна кнопка «Виправити час» (працює навіть після перезапуску бота)."""
 
-    def __init__(self, boss_id: int, label: str = "Исправить время") -> None:
+    def __init__(self, boss_id: int, label: str = "Виправити час") -> None:
         self.boss_id = boss_id
         if len(label) > 80:
             label = label[:77] + "..."
@@ -205,7 +205,7 @@ class FixTimeButton(
         match: re.Match[str],
     ) -> "FixTimeButton":
         boss_id = int(match["boss_id"])
-        return cls(boss_id=boss_id, label=item.label or "Исправить время")
+        return cls(boss_id=boss_id, label=item.label or "Виправити час")
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot: BossTrackerBot = interaction.client  # type: ignore[assignment]

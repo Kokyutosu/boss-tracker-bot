@@ -191,3 +191,18 @@ def test_compute_auto_extend_multiple_cycles() -> None:
     assert extended is True
     assert missed == 3
     assert new_ts == next_ts + 3 * 360 * 60
+
+
+from database import format_duration_minutes
+
+
+def test_ukrainian_duration_and_time_error_messages() -> None:
+    assert format_duration_minutes(360) == "6 год"
+    assert format_duration_minutes(150) == "2 год 30 хв"
+    assert format_duration_minutes(45) == "45 хв"
+
+    with pytest.raises(ValueError, match="Години мають бути від 00 до 23"):
+        parse_kill_time("25:99")
+
+    with pytest.raises(ValueError, match="Неправильний формат часу"):
+        parse_kill_time("неправильно")

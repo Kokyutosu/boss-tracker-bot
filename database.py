@@ -15,10 +15,10 @@ logger = logging.getLogger(__name__)
 def format_duration_minutes(total_minutes: int) -> str:
     hours, minutes = divmod(total_minutes, 60)
     if hours and minutes:
-        return f"{hours}ч {minutes}м"
+        return f"{hours} год {minutes} хв"
     if hours:
-        return f"{hours}ч"
-    return f"{minutes}м"
+        return f"{hours} год"
+    return f"{minutes} хв"
 
 
 @dataclass(slots=True)
