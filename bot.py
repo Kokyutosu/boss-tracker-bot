@@ -76,6 +76,42 @@ def _parse_aliases_csv(raw: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _merge_aliases(
+    current: list[str],
+    *,
+    replace_raw: str | None = None,
+    add_raw: str | None = None,
+    remove_raw: str | None = None,
+) -> list[str] | None:
+    if replace_raw is None and add_raw is None and remove_raw is None:
+        return None
+
+    base = _parse_aliases_csv(replace_raw) if replace_raw is not None else list(current)
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for alias in base:
+        cleaned = alias.strip()
+        key = cleaned.casefold()
+        if cleaned and key not in seen:
+            seen.add(key)
+            result.append(cleaned)
+
+    if add_raw is not None:
+        for alias in _parse_aliases_csv(add_raw):
+            key = alias.casefold()
+            if key not in seen:
+                seen.add(key)
+                result.append(alias)
+
+    if remove_raw is not None:
+        to_remove = {alias.casefold() for alias in _parse_aliases_csv(remove_raw)}
+        if to_remove:
+            result = [alias for alias in result if alias.casefold() not in to_remove]
+
+    return result
+
+
 def _pluralize_bosses(count: int) -> str:
     mod100 = count % 100
     mod10 = count % 10
@@ -931,10 +967,14 @@ def register_commands(bot: BossTrackerBot) -> None:
     @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.describe(
         boss="Виберіть боса",
+        name_ru="Нове основне ім'я боса",
+        name_en="Нове англійське ім'я (передайте '-' щоб очистити)",
         respawn_minutes="Новий час респу у хвилинах",
         region="Новий регіон",
         location="Нова підлокація (передайте '-' щоб очистити)",
-        aliases="Нові аліаси через кому (передайте '-' щоб очистити)",
+        aliases="Повна заміна аліасів через кому (передайте '-' щоб очистити)",
+        add_aliases="Додати аліаси через кому до існуючих",
+        remove_aliases="Видалити вказані аліаси через кому",
         spawn_chance="Новий шанс появи у % (1–100)",
         after_restart_minutes="Час після рестарту у хвилинах (0 — очистити)",
         is_purple="Фіол-бос (True / False)",
@@ -943,10 +983,14 @@ def register_commands(bot: BossTrackerBot) -> None:
     async def cmd_boss_edit(
         interaction: discord.Interaction,
         boss: str,
+        name_ru: str | None = None,
+        name_en: str | None = None,
         respawn_minutes: app_commands.Range[int, 1, 10080] | None = None,
         region: str | None = None,
         location: str | None = None,
         aliases: str | None = None,
+        add_aliases: str | None = None,
+        remove_aliases: str | None = None,
         spawn_chance: app_commands.Range[int, 1, 100] | None = None,
         after_restart_minutes: app_commands.Range[int, 0, 10080] | None = None,
         is_purple: bool | None = None,
@@ -959,10 +1003,14 @@ def register_commands(bot: BossTrackerBot) -> None:
         if all(
             v is None
             for v in (
+                name_ru,
+                name_en,
                 respawn_minutes,
                 region,
                 location,
                 aliases,
+                add_aliases,
+                remove_aliases,
                 spawn_chance,
                 after_restart_minutes,
                 is_purple,
@@ -974,8 +1022,28 @@ def register_commands(bot: BossTrackerBot) -> None:
             )
             return
 
-        clean_location = "" if location == "-" else location
-        clean_aliases = _parse_aliases_csv(aliases) if aliases is not None else None
+        clean_name_ru: str | None = None
+        if name_ru is not None:
+            clean_name_ru = name_ru.strip()
+            if not clean_name_ru:
+                await interaction.response.send_message(
+                    "❌ Основне ім'я боса (`name_ru`) не може бути порожнім.",
+                    ephemeral=True,
+                )
+                return
+
+        clean_name_en = (
+            "" if (name_en is not None and name_en.strip() == "-") else name_en
+        )
+        clean_location = (
+            "" if (location is not None and location.strip() == "-") else location
+        )
+        clean_aliases = _merge_aliases(
+            target.aliases,
+            replace_raw=aliases,
+            add_raw=add_aliases,
+            remove_raw=remove_aliases,
+        )
         clear_restart = after_restart_minutes == 0
         restart_val = None if clear_restart else after_restart_minutes
 
@@ -983,6 +1051,8 @@ def register_commands(bot: BossTrackerBot) -> None:
             target.id,
             region=region,
             location=clean_location,
+            name_ru=clean_name_ru,
+            name_en=clean_name_en,
             aliases=clean_aliases,
             respawn_minutes=respawn_minutes,
             spawn_chance=spawn_chance,

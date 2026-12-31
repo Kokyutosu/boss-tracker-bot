@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from bot import _format_timer_line
+from bot import _format_timer_line, _merge_aliases
 from database import (
     Boss,
     Database,
@@ -370,3 +370,97 @@ def test_compact_ui_hides_region_and_location() -> None:
     assert "Муравейник" not in line
     assert "🟣 **Королева Муравьев**" in line
     assert "🎲 33%" in line
+
+
+# --- Тести редагування імен та аліасів боса (/boss_edit) ---
+
+@pytest.mark.asyncio
+async def test_update_boss_names_preserves_active_timer(tmp_path: Path) -> None:
+    db = Database(db_path=str(tmp_path / "edit_names.db"), seed_path=str(SEED_FILE))
+    await db.connect()
+    try:
+        bosses = await db.get_all_bosses()
+        target = next(b for b in bosses if b.name_ru == "Базил")
+
+        kill_ts = 1_700_000_000
+        expected_respawn_ts = kill_ts + target.respawn_minutes * 60
+        await db.upsert_timer(
+            boss_id=target.id,
+            last_kill_ts=kill_ts,
+            respawn_minutes=target.respawn_minutes,
+            force=True,
+        )
+
+        # Оновлення name_ru та name_en
+        updated = await db.update_boss(
+            target.id,
+            name_ru="Базил Оновлений",
+            name_en="Basila Updated",
+        )
+        assert updated is not None
+        assert updated.name_ru == "Базил Оновлений"
+        assert updated.name_en == "Basila Updated"
+        assert updated.full_name == "Базил Оновлений (Basila Updated)"
+
+        timer = await db.get_timer(target.id)
+        assert timer is not None
+        assert timer.last_kill_ts == kill_ts
+        assert timer.next_respawn_ts == expected_respawn_ts
+        assert timer.boss.name_ru == "Базил Оновлений"
+        assert timer.boss.name_en == "Basila Updated"
+
+        # Очищення name_en до ""
+        cleared_en = await db.update_boss(target.id, name_en="")
+        assert cleared_en is not None
+        assert cleared_en.name_ru == "Базил Оновлений"
+        assert cleared_en.name_en == ""
+        assert cleared_en.full_name == "Базил Оновлений"
+
+        timer_after_clear = await db.get_timer(target.id)
+        assert timer_after_clear is not None
+        assert timer_after_clear.last_kill_ts == kill_ts
+        assert timer_after_clear.next_respawn_ts == expected_respawn_ts
+        assert timer_after_clear.boss.name_en == ""
+    finally:
+        await db.close()
+
+
+def test_merge_aliases_add_remove_replace_and_clear() -> None:
+    # Жодних змін — повертає None
+    assert _merge_aliases(["ак", "qa"]) is None
+
+    # Додавання нових аліасів без дублів (регістронезалежно)
+    assert _merge_aliases(
+        ["Василиск", "вася"],
+        add_raw="ВАСЯ, басила, Новий, новий",
+    ) == ["Василиск", "вася", "басила", "Новий"]
+
+    # Видалення існуючих аліасів (регістронезалежно)
+    assert _merge_aliases(
+        ["Василиск", "вася", "QA"],
+        remove_raw="ВАСЯ, qa, неіснуючий",
+    ) == ["Василиск"]
+
+    # Повна заміна списку аліасів
+    assert _merge_aliases(
+        ["старий1", "старий2"],
+        replace_raw="Альфа, Бета, альфа",
+    ) == ["Альфа", "Бета"]
+
+    # Очищення всіх аліасів через "-"
+    assert _merge_aliases(["старий1", "старий2"], replace_raw="-") == []
+
+    # Комбінація: спочатку база (replace_raw), потім add_raw і remove_raw
+    assert _merge_aliases(
+        ["старий"],
+        replace_raw="Альфа, Бета",
+        add_raw="Гамма, бета",
+        remove_raw="АЛЬФА",
+    ) == ["Бета", "Гамма"]
+
+    # Очищення через "-" + додавання нових
+    assert _merge_aliases(
+        ["старий"],
+        replace_raw="-",
+        add_raw="НовийАліас",
+    ) == ["НовийАліас"]
