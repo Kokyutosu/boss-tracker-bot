@@ -29,9 +29,16 @@ def build_kill_embed(
         title=f"⚔️ {boss.purple_badge}{boss.full_name}",
         color=discord.Color.purple() if boss.is_purple else discord.Color.green(),
     )
-    embed.add_field(name="📍 Локація", value=boss.location_display, inline=True)
     embed.add_field(name="⏱️ Респ", value=boss.respawn_display, inline=True)
     embed.add_field(name="🎲 Шанс", value=f"{boss.spawn_chance}%", inline=True)
+    if boss.after_restart_display:
+        embed.add_field(
+            name="🔁 Після рестарту",
+            value=boss.after_restart_display,
+            inline=True,
+        )
+    else:
+        embed.add_field(name="\u200b", value="\u200b", inline=True)
 
     embed.add_field(
         name="💀 Час вбивства",
@@ -44,14 +51,7 @@ def build_kill_embed(
         value=f"<t:{timer.next_respawn_ts}:t> (<t:{timer.next_respawn_ts}:R>){respawn_tag}",
         inline=True,
     )
-    if boss.after_restart_display:
-        embed.add_field(
-            name="🔁 Після рестарту",
-            value=boss.after_restart_display,
-            inline=True,
-        )
-    else:
-        embed.add_field(name="\u200b", value="\u200b", inline=True)
+    embed.add_field(name="\u200b", value="\u200b", inline=True)
 
     footer_parts = [source_text]
     if skipped_duplicates > 0:
@@ -91,7 +91,7 @@ def build_multi_kill_embed(
         )
         lines.append(
             f"• {boss.purple_badge}**{boss.name_ru}** "
-            f"(`{boss.location_display}` • 🎲 {boss.spawn_chance}%{restart_part})\n"
+            f"(🎲 {boss.spawn_chance}%{restart_part})\n"
             f"  💀 Вбито: <t:{timer.last_kill_ts}:t> (<t:{timer.last_kill_ts}:d>) → "
             f"🔔 Респ: <t:{timer.next_respawn_ts}:t> (<t:{timer.next_respawn_ts}:R>){resp_note}"
         )
@@ -223,3 +223,60 @@ class FixTimeView(discord.ui.View):
         else:
             for boss in boss_or_bosses[:25]:
                 self.add_item(FixTimeButton(boss_id=boss.id, label=boss.name_ru))
+
+
+class ConfirmClearTimersView(discord.ui.View):
+    """Кнопки підтвердження очищення всіх активних таймерів."""
+
+    def __init__(self, bot: "BossTrackerBot", author_id: int) -> None:
+        super().__init__(timeout=60.0)
+        self.bot = bot
+        self.author_id = author_id
+
+    @discord.ui.button(
+        label="Очистити всі таймери",
+        emoji="🗑️",
+        style=discord.ButtonStyle.danger,
+    )
+    async def confirm_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "❌ Підтвердити очищення може лише автор команди.",
+                ephemeral=True,
+            )
+            return
+
+        count = await self.bot.db.clear_all_timers()
+        self.stop()
+        await interaction.response.edit_message(
+            content=f"🧹 Очищено активних таймерів: **{count}**.",
+            embed=None,
+            view=None,
+        )
+
+    @discord.ui.button(
+        label="Скасувати",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def cancel_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "❌ Скасувати дію може лише автор команди.",
+                ephemeral=True,
+            )
+            return
+
+        self.stop()
+        await interaction.response.edit_message(
+            content="❎ Очищення скасовано.",
+            embed=None,
+            view=None,
+        )

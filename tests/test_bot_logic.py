@@ -7,14 +7,23 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from database import Boss, Database, compute_auto_extend
+from bot import _format_timer_line
+from database import (
+    Boss,
+    Database,
+    TimerEntry,
+    compute_auto_extend,
+    format_duration_minutes,
+    group_timers_into_chains,
+)
 from matcher import find_best_boss, search_bosses
+from ui import build_kill_embed, build_multi_kill_embed
 from vision import build_vision_prompt, parse_kill_time
 
 SEED_FILE = Path(__file__).resolve().parent.parent / "bosses_seed.json"
 
 
-# --- Тесты справочника bosses_seed.json (53 босса) ---
+# --- Тести довідника bosses_seed.json (53 боси) ---
 
 @pytest.mark.asyncio
 async def test_seed_contains_exact_53_bosses_and_new_fields(tmp_path: Path) -> None:
@@ -28,13 +37,11 @@ async def test_seed_contains_exact_53_bosses_and_new_fields(tmp_path: Path) -> N
         assert len(bosses) == 53
 
         by_name = {b.name_ru: b for b in bosses}
-        # Пробужденные боссы не должны быть отдельными записями
         assert "Пробужденная Фелис" not in by_name
         assert "Пробужденный Гарет" not in by_name
         assert "Пробужденный Брека" not in by_name
         assert "Тромба" not in by_name
 
-        # Проверка новых атрибутов
         assert by_name["Глаки"].is_purple is True
         assert by_name["Глаки"].spawn_chance == 100
         assert by_name["Глаки"].after_restart_minutes == 840
@@ -51,7 +58,6 @@ async def test_seed_contains_exact_53_bosses_and_new_fields(tmp_path: Path) -> N
         assert by_name["Олукт"].is_purple is True
         assert "Олкут" in by_name["Олукт"].aliases
 
-        # Промпт корректно собирается даже с пустыми name_en
         prompt = build_vision_prompt(bosses)
         assert "- Фаробос | алиасы: Тромба, Tromba (Глудио)" in prompt
         assert " /  " not in prompt
@@ -59,7 +65,7 @@ async def test_seed_contains_exact_53_bosses_and_new_fields(tmp_path: Path) -> N
         await db.close()
 
 
-# --- Тесты матчинга пробужденных, Тромбы и старых названий ---
+# --- Тести матчингу пробуджених, Тромби та старих назв ---
 
 @pytest.fixture
 def seeded_bosses() -> list[Boss]:
@@ -93,13 +99,12 @@ def test_matcher_awakened_merges_into_normal_bosses(seeded_bosses: list[Boss]) -
         ("Гарет", "Гарет"),
         ("Пробужденный Брека", "Брека"),
         ("Awakened Breka", "Брека"),
-        # Даже пробужденная версия другого босса не путается с Гаретом/Фелис/Брекой
         ("Пробужденный Кельсус", "Кельсус"),
         ("Пробужденный Матура", "Матура"),
     ]:
         boss, score = find_best_boss(query, seeded_bosses)
-        assert boss is not None, f"Не найден босс для запроса {query!r}"
-        assert boss.name_ru == expected, f"{query!r} сматчился на {boss.name_ru!r} вместо {expected!r}"
+        assert boss is not None, f"Не знайдено боса для запиту {query!r}"
+        assert boss.name_ru == expected
         assert score >= 95.0
 
 
@@ -125,14 +130,13 @@ def test_matcher_tromba_and_renamed_bosses(seeded_bosses: list[Boss]) -> None:
         boss, _ = find_best_boss(query, seeded_bosses)
         assert boss is not None and boss.name_ru == expected
 
-    # Автокомплит находит и по старому имени, и по "Пробужденный"
     ac_tromba = search_bosses("тромба", seeded_bosses)
     assert ac_tromba and ac_tromba[0].name_ru == "Фаробос"
     ac_aw = search_bosses("пробужденный гарет", seeded_bosses)
     assert ac_aw and ac_aw[0].name_ru == "Гарет"
 
 
-# --- Тесты парсинга времени ---
+# --- Тести парсингу часу та українських форматів ---
 
 def test_parse_kill_time_full_date_and_midnight() -> None:
     tz = ZoneInfo("Europe/Kyiv")
@@ -145,7 +149,19 @@ def test_parse_kill_time_full_date_and_midnight() -> None:
     assert datetime.fromtimestamp(ts_mid, tz=tz) == datetime(2026, 5, 9, 23, 55, 0, tzinfo=tz)
 
 
-# --- Тесты защиты от дублей и автопродления ---
+def test_ukrainian_duration_and_time_error_messages() -> None:
+    assert format_duration_minutes(360) == "6 год"
+    assert format_duration_minutes(150) == "2 год 30 хв"
+    assert format_duration_minutes(45) == "45 хв"
+
+    with pytest.raises(ValueError, match="Години мають бути від 00 до 23"):
+        parse_kill_time("25:99")
+
+    with pytest.raises(ValueError, match="Неправильний формат часу"):
+        parse_kill_time("неправильно")
+
+
+# --- Тести захисту від дублів та автопродовження ---
 
 @pytest.mark.asyncio
 async def test_database_upsert_same_boss_awakened_and_normal(tmp_path: Path) -> None:
@@ -158,7 +174,6 @@ async def test_database_upsert_same_boss_awakened_and_normal(tmp_path: Path) -> 
         assert aw_felis is not None and norm_felis is not None
         assert aw_felis.id == norm_felis.id
 
-        # Сначала более свежий килл (06:46), затем старый (02:43) -> старый пропускается
         t_new = parse_kill_time("05.11.2026 06:46", tz_name="Europe/Kyiv")
         r_new = parse_kill_time("05.11.2026 08:46", tz_name="Europe/Kyiv", allow_future=True)
         t_old = parse_kill_time("05.11.2026 02:43", tz_name="Europe/Kyiv")
@@ -193,16 +208,165 @@ def test_compute_auto_extend_multiple_cycles() -> None:
     assert new_ts == next_ts + 3 * 360 * 60
 
 
-from database import format_duration_minutes
+# --- Тести групування у чейни ---
+
+def _make_timer(boss_id: int, name: str, next_ts: int) -> TimerEntry:
+    boss = Boss(
+        id=boss_id,
+        region="Глудио",
+        location="Южная пустошь",
+        name_ru=name,
+        name_en="",
+        aliases=[],
+        respawn_minutes=240,
+        spawn_chance=50,
+    )
+    return TimerEntry(
+        boss=boss,
+        last_kill_ts=next_ts - 240 * 60,
+        next_respawn_ts=next_ts,
+        reminded=0,
+        is_estimated=0,
+        missed_cycles=0,
+    )
 
 
-def test_ukrainian_duration_and_time_error_messages() -> None:
-    assert format_duration_minutes(360) == "6 год"
-    assert format_duration_minutes(150) == "2 год 30 хв"
-    assert format_duration_minutes(45) == "45 хв"
+def test_group_timers_into_chains() -> None:
+    assert group_timers_into_chains([]) == []
 
-    with pytest.raises(ValueError, match="Години мають бути від 00 до 23"):
-        parse_kill_time("25:99")
+    base = 1_700_000_000
+    t1 = _make_timer(1, "Базил", base)
+    t2 = _make_timer(2, "Чертуба", base + 20 * 60)      # +20 хв від t1
+    t3 = _make_timer(3, "Фаробос", base + 45 * 60)      # +25 хв від t2
+    t4 = _make_timer(4, "Кельсус", base + 95 * 60)      # +50 хв від t3
+    t5 = _make_timer(5, "Сабан", base + 200 * 60)       # +105 хв від t4
 
-    with pytest.raises(ValueError, match="Неправильний формат часу"):
-        parse_kill_time("неправильно")
+    # Одиночний таймер
+    assert len(group_timers_into_chains([t1], gap_minutes=30)) == 1
+    assert len(group_timers_into_chains([t1], gap_minutes=30)[0]) == 1
+
+    # Інтервал 30 хв: [t1, t2, t3], [t4], [t5]
+    chains_30 = group_timers_into_chains([t1, t2, t3, t4, t5], gap_minutes=30)
+    assert [[e.boss.id for e in g] for g in chains_30] == [[1, 2, 3], [4], [5]]
+
+    # Інтервал 60 хв: [t1, t2, t3, t4], [t5]
+    chains_60 = group_timers_into_chains([t1, t2, t3, t4, t5], gap_minutes=60)
+    assert [[e.boss.id for e in g] for g in chains_60] == [[1, 2, 3, 4], [5]]
+
+
+# --- Тести /restart (apply_server_restart) та /clear_timers (clear_all_timers) ---
+
+@pytest.mark.asyncio
+async def test_apply_server_restart_clear_and_keep(tmp_path: Path) -> None:
+    db = Database(db_path=str(tmp_path / "restart.db"), seed_path=str(SEED_FILE))
+    await db.connect()
+    try:
+        bosses = await db.get_all_bosses()
+        with_restart = [b for b in bosses if b.after_restart_minutes is not None]
+        no_restart_boss = next(b for b in bosses if b.after_restart_minutes is None)
+
+        old_kill_ts = 1_700_000_000
+        await db.upsert_timer(no_restart_boss.id, old_kill_ts, no_restart_boss.respawn_minutes, force=True)
+
+        restart_ts = 1_700_010_000
+
+        # 1. clear_others=False -> старий таймер зберігається, інші оновлюються
+        updated_keep = await db.apply_server_restart(restart_ts, clear_others=False)
+        assert len(updated_keep) == len(with_restart)
+        assert await db.get_timer(no_restart_boss.id) is not None
+        assert await db.count_active_timers() == len(with_restart) + 1
+
+        for entry in updated_keep:
+            assert entry.last_kill_ts == restart_ts
+            assert entry.boss.after_restart_minutes is not None
+            assert entry.next_respawn_ts == restart_ts + entry.boss.after_restart_minutes * 60
+            assert entry.reminded == 0
+            assert entry.is_estimated == 0
+            assert entry.missed_cycles == 0
+
+        # 2. clear_others=True -> старий таймер видаляється
+        updated_clear = await db.apply_server_restart(restart_ts + 60, clear_others=True)
+        assert len(updated_clear) == len(with_restart)
+        assert await db.get_timer(no_restart_boss.id) is None
+        assert await db.count_active_timers() == len(with_restart)
+
+        all_timers = await db.get_all_upcoming_timers()
+        assert [t.next_respawn_ts for t in all_timers] == sorted(t.next_respawn_ts for t in all_timers)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_clear_all_timers_keeps_bosses(tmp_path: Path) -> None:
+    db = Database(db_path=str(tmp_path / "clear.db"), seed_path=str(SEED_FILE))
+    await db.connect()
+    try:
+        bosses = await db.get_all_bosses()
+        assert len(bosses) == 53
+
+        for boss in bosses[:5]:
+            await db.upsert_timer(boss.id, 1_700_000_000, boss.respawn_minutes, force=True)
+
+        assert await db.count_active_timers() == 5
+        deleted = await db.clear_all_timers()
+        assert deleted == 5
+        assert await db.count_active_timers() == 0
+        assert await db.get_all_upcoming_timers() == []
+        assert len(await db.get_all_bosses()) == 53
+    finally:
+        await db.close()
+
+
+# --- Тести компактного UI (без регіонів та локацій) ---
+
+def test_compact_ui_hides_region_and_location() -> None:
+    boss = Boss(
+        id=24,
+        region="Глудио",
+        location="Муравейник (3-й этаж)",
+        name_ru="Королева Муравьев",
+        name_en="Queen Ant",
+        aliases=["ак", "qa"],
+        respawn_minutes=360,
+        spawn_chance=33,
+        after_restart_minutes=840,
+        is_purple=True,
+    )
+    timer = TimerEntry(
+        boss=boss,
+        last_kill_ts=1_700_000_000,
+        next_respawn_ts=1_700_000_000 + 360 * 60,
+        reminded=0,
+        is_estimated=0,
+        missed_cycles=0,
+    )
+
+    embed = build_kill_embed(boss, timer, source_text="Введено вручну: Тестер")
+    embed_dump = " ".join(
+        [
+            embed.title or "",
+            embed.description or "",
+            embed.footer.text or "",
+            *[f"{f.name} {f.value}" for f in embed.fields],
+        ]
+    )
+    assert "Глудио" not in embed_dump
+    assert "Муравейник" not in embed_dump
+    assert "Локація" not in embed_dump
+    assert "🟣" in embed_dump
+    assert "33%" in embed_dump
+    assert "14 год" in embed_dump
+
+    multi = build_multi_kill_embed(
+        [(boss, timer, False)],
+        source_text="Скриншот від Тестер",
+    )
+    assert "Глудио" not in (multi.description or "")
+    assert "Муравейник" not in (multi.description or "")
+    assert "🟣" in (multi.description or "")
+
+    line = _format_timer_line(timer)
+    assert "Глудио" not in line
+    assert "Муравейник" not in line
+    assert "🟣 **Королева Муравьев**" in line
+    assert "🎲 33%" in line

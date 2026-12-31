@@ -5,7 +5,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import aiosqlite
 
@@ -79,8 +79,8 @@ def compute_auto_extend(
     grace_period_seconds: int,
 ) -> tuple[int, int, bool]:
     """
-    Чистая функция расчета автопродления таймера.
-    Возвращает (new_next_respawn_ts, new_missed_cycles, was_extended).
+    Чиста функція розрахунку автопродовження таймера.
+    Повертає (new_next_respawn_ts, new_missed_cycles, was_extended).
     """
     respawn_seconds = respawn_minutes * 60
     if respawn_seconds <= 0:
@@ -93,6 +93,31 @@ def compute_auto_extend(
         extended = True
 
     return next_respawn_ts, missed_cycles, extended
+
+
+def group_timers_into_chains(
+    timers: Sequence[TimerEntry],
+    gap_minutes: int = 30,
+) -> list[list[TimerEntry]]:
+    """
+    Розбиває відсортовані за next_respawn_ts таймери на чейни.
+    Новий таймер потрапляє в поточний чейн, якщо різниця з попереднім <= gap_minutes * 60.
+    """
+    if not timers:
+        return []
+
+    ordered = sorted(timers, key=lambda entry: entry.next_respawn_ts)
+    gap_seconds = gap_minutes * 60
+    chains: list[list[TimerEntry]] = [[ordered[0]]]
+
+    for entry in ordered[1:]:
+        prev = chains[-1][-1]
+        if entry.next_respawn_ts - prev.next_respawn_ts <= gap_seconds:
+            chains[-1].append(entry)
+        else:
+            chains.append([entry])
+
+    return chains
 
 
 def _parse_aliases_json(raw: str | None) -> list[str]:
@@ -263,7 +288,7 @@ class Database:
             await self.conn.commit()
             logger.info("Загружено %d боссов из %s", len(rows_to_insert), seed_file)
 
-    # --- CRUD для боссов ---
+    # --- CRUD для босів ---
 
     async def get_all_bosses(self, region: str | None = None) -> list[Boss]:
         if region:
@@ -278,7 +303,7 @@ class Database:
             query = f"""
                 SELECT {_BOSS_COLUMNS}
                 FROM bosses
-                ORDER BY region COLLATE NOCASE ASC, name_ru COLLATE NOCASE ASC
+                ORDER BY respawn_minutes ASC, name_ru COLLATE NOCASE ASC
             """
             params = ()
 
@@ -420,7 +445,7 @@ class Database:
         logger.info("Удален босс #%d: %s", boss.id, boss.name_ru)
         return boss
 
-    # --- CRUD для таймеров ---
+    # --- CRUD для таймерів ---
 
     async def upsert_timer(
         self,
@@ -488,6 +513,98 @@ class Database:
         ) as cursor:
             rows = await cursor.fetchall()
         return [_row_to_timer(row) for row in rows]
+
+    async def get_all_upcoming_timers(self) -> list[TimerEntry]:
+        """Повертає всі активні таймери без LIMIT, відсортовані за часом респу ASC."""
+        async with self.conn.execute(
+            f"{_TIMER_JOIN_SELECT} ORDER BY t.next_respawn_ts ASC"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [_row_to_timer(row) for row in rows]
+
+    async def count_active_timers(self) -> int:
+        async with self.conn.execute("SELECT COUNT(*) AS cnt FROM timers") as cursor:
+            row = await cursor.fetchone()
+        return int(row["cnt"]) if row else 0
+
+    async def clear_all_timers(self) -> int:
+        """Видаляє всі активні таймери з таблиці timers, не чіпаючи довідник bosses."""
+        async with self._lock:
+            cursor = await self.conn.execute("DELETE FROM timers")
+            deleted_count = (
+                cursor.rowcount
+                if cursor.rowcount is not None and cursor.rowcount >= 0
+                else 0
+            )
+            await self.conn.commit()
+        logger.info("Очищены все активные таймеры: %d", deleted_count)
+        return deleted_count
+
+    async def apply_server_restart(
+        self,
+        restart_ts: int,
+        *,
+        clear_others: bool = True,
+    ) -> list[TimerEntry]:
+        """
+        Виставляє таймери для всіх босів із заданим after_restart_minutes
+        в одній транзакції. Якщо clear_others=True — попередньо очищає всі старі таймери.
+        Повертає список оновлених TimerEntry, відсортований за next_respawn_ts ASC.
+        """
+        async with self._lock:
+            if clear_others:
+                await self.conn.execute("DELETE FROM timers")
+
+            async with self.conn.execute(
+                "SELECT id, after_restart_minutes FROM bosses WHERE after_restart_minutes IS NOT NULL"
+            ) as cursor:
+                boss_rows = await cursor.fetchall()
+
+            params = [
+                (
+                    row["id"],
+                    restart_ts,
+                    restart_ts + int(row["after_restart_minutes"]) * 60,
+                )
+                for row in boss_rows
+            ]
+
+            if params:
+                await self.conn.executemany(
+                    """
+                    INSERT INTO timers (
+                        boss_id, last_kill_ts, next_respawn_ts, reminded, is_estimated, missed_cycles
+                    )
+                    VALUES (?, ?, ?, 0, 0, 0)
+                    ON CONFLICT(boss_id) DO UPDATE SET
+                        last_kill_ts = excluded.last_kill_ts,
+                        next_respawn_ts = excluded.next_respawn_ts,
+                        reminded = 0,
+                        is_estimated = 0,
+                        missed_cycles = 0
+                    """,
+                    params,
+                )
+
+            await self.conn.commit()
+
+            async with self.conn.execute(
+                f"""
+                {_TIMER_JOIN_SELECT}
+                WHERE b.after_restart_minutes IS NOT NULL
+                ORDER BY t.next_respawn_ts ASC, b.name_ru COLLATE NOCASE ASC
+                """
+            ) as cursor:
+                updated_rows = await cursor.fetchall()
+
+        updated = [_row_to_timer(row) for row in updated_rows]
+        logger.info(
+            "Применен рестарт сервера (ts=%d, clear_others=%s): обновлено %d таймеров",
+            restart_ts,
+            clear_others,
+            len(updated),
+        )
+        return updated
 
     async def get_timers_to_remind(
         self,
